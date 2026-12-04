@@ -172,23 +172,30 @@ jobs:
           EOF
           docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3 sh /workdir/docker-openssl.sh
 
-      - name: general tag and release ipk
-        id: tag
-        run: |
-          cd ${{ github.workspace }}
-          echo "release_tag=${{needs.get-version.outputs.CUR_VERSION}}-openssl1-canary" >> $GITHUB_OUTPUT
-          touch release.txt
-          echo "包含一些上游未合并的更新" >> release.txt
-          echo ${{ github.sha }} >> release.txt
-          echo "status=success" >> $GITHUB_OUTPUT
-      - name: Upload firmware to release
-        uses: softprops/action-gh-release@v3
-        if: steps.tag.outputs.status == 'success'
-        env:
-          GITHUB_TOKEN: ${{ secrets.TOKEN }}
+      #- name: general tag and release ipk
+      #  id: tag
+      #  run: |
+      #    cd ${{ github.workspace }}
+      #    echo "release_tag=${{needs.get-version.outputs.CUR_VERSION}}-openssl1-canary" >> $GITHUB_OUTPUT
+      #    touch release.txt
+      #    echo "包含一些上游未合并的更新" >> release.txt
+      #    echo ${{ github.sha }} >> release.txt
+      #    echo "status=success" >> $GITHUB_OUTPUT
+      #- name: Upload firmware to release
+      #  uses: softprops/action-gh-release@v3
+      #  if: steps.tag.outputs.status == 'success'
+      #  env:
+      #    GITHUB_TOKEN: ${{ secrets.TOKEN }}
+      #  with:
+      #    tag_name: ${{ steps.tag.outputs.release_tag }}
+      #    body_path: release.txt
+      #    prerelease: true
+      #    files: |
+      #      ${{ github.workspace }}/build/*
+      - name: Upload regular openwrt/alpine packages to artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.tag.outputs.release_tag }}
-          body_path: release.txt
-          prerelease: true
-          files: |
+          name: smartdns-regular-openwrt-${{ matrix.goarch }}-canary
+          path: |
             ${{ github.workspace }}/build/*
+          if-no-files-found: warn
