@@ -57,7 +57,7 @@ void _dns_server_post_context_init_from(struct dns_server_post_context *context,
 	context->packet_maxlen = sizeof(context->packet_buff);
 	context->inpacket = inpacket;
 	context->inpacket_len = inpacket_len;
-	context->inpacket_maxlen = sizeof(context->inpacket);
+	context->inpacket_maxlen = sizeof(context->inpacket_buff);
 	context->qtype = request->qtype;
 	context->request = request;
 }
@@ -403,6 +403,10 @@ static int _dns_add_rrs(struct dns_server_post_context *context)
 
 	if (request->has_ecs) {
 		ret |= dns_add_OPT_ECS(context->packet, &request->ecs);
+	}
+
+	if (request->tcp_keepalive > 0) {
+		ret |= dns_add_OPT_TCP_KEEPALIVE(context->packet, request->tcp_keepalive);
 	}
 
 	if (!list_empty(&request->srv_list)) {

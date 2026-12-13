@@ -147,6 +147,8 @@ struct dns_server_conn_head {
 	const char *dns_group;
 	uint32_t server_flags;
 	struct nftset_ipset_rules *ipset_nftset_rule;
+	int close_after_send;
+	int query_limit_reject;
 };
 
 struct dns_server_post_context {
@@ -321,6 +323,9 @@ struct dns_request {
 	int has_ecs;
 	struct dns_opt_ecs ecs;
 	int edns0_do;
+	/* accepted EDNS TCP keepalive (RFC 7828) value in units of 100ms,
+	 * echoed back in the response for TCP/TLS connections. */
+	unsigned short tcp_keepalive;
 
 	struct list_head https_svcb_list;
 
@@ -414,6 +419,13 @@ struct dns_request {
 	int query_time;
 };
 
+struct dns_ping_ip_pool {
+	pthread_mutex_t lock;
+	DECLARE_HASHTABLE(map, 16);
+	struct list_head expire_list;
+	int num;
+};
+
 /* dns server data */
 struct dns_server {
 	atomic_t run;
@@ -431,6 +443,8 @@ struct dns_server {
 	struct list_head request_list;
 	atomic_t request_num;
 
+	struct dns_ping_ip_pool ping_ip_pool;
+
 	DECLARE_HASHTABLE(request_pending, 12);
 	pthread_mutex_t request_pending_lock;
 
@@ -441,6 +455,8 @@ struct dns_server {
 };
 
 extern struct dns_server server;
+
+int _dns_server_is_query_limit_exceeded(void);
 
 int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket, int inpacket_len,
 					 struct sockaddr_storage *local, socklen_t local_len, struct sockaddr_storage *from,
