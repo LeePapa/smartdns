@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #ifdef WITH_ZLIB
 #include <zlib.h>
@@ -76,6 +77,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_RST_STREAM_CLOSED 5
 #define HTTP2_RST_REFUSED_STREAM 7
 #define HTTP2_RST_COMPRESSION_ERROR 9
+#define HTTP2_RST_ENHANCE_YOUR_CALM 11
 
 /* HTTP/2 Frame Flags */
 #define HTTP2_FLAG_END_STREAM 0x01
@@ -92,12 +94,23 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_SETTINGS_MAX_FRAME_SIZE 0x05
 #define HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE 0x06
 
+/* Incoming non-ACK SETTINGS rate limit: 10 frames/s with a burst of 20. */
+#define HTTP2_SETTINGS_RATE_PER_SEC 10
+#define HTTP2_SETTINGS_BURST 20
+#define HTTP2_SETTINGS_TOKEN_SCALE 1000
+
 /* Default values */
 #define HTTP2_DEFAULT_WINDOW_SIZE 65535
 #define HTTP2_DEFAULT_MAX_FRAME_SIZE 16384
 #define HTTP2_FRAME_HEADER_SIZE 9
 #define HTTP2_MAX_HEADER_TABLE_SIZE HPACK_MAX_DYNAMIC_TABLE_SIZE
+/* Cap on the compressed HPACK block buffer. */
 #define HTTP2_MAX_HEADER_BLOCK_SIZE 65536
+/* Maximum decoded header list size (RFC 7540 Section 6.5.2): name length +
+ * value length + 32 octets per field. This is both advertised to the peer and
+ * enforced locally. */
+#define HTTP2_MAX_HEADER_LIST_SIZE 65536
+#define HTTP2_MAX_PENDING_SEND_BODY (1024 * 1024)
 #define HTTP2_INITIAL_HEADER_TABLE_SIZE 4096 /* RFC 7540 Section 6.5.2 */
 #define HTTP2_CONNECTION_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define HTTP2_CONNECTION_PREFACE_LEN 24
@@ -122,6 +135,8 @@ struct http2_stream {
 	/* Headers using hashmap like http_head */
 	struct http_head_fields header_list;
 	DECLARE_HASHTABLE(header_map, 4);
+	size_t header_list_size;   /* Decoded header list bytes, RFC 7540 Section 6.5.2 */
+	int header_list_limit_exceeded;
 
 	uint8_t *body_buffer;
 	int body_buffer_size;
@@ -142,6 +157,7 @@ struct http2_stream {
 	int pending_send_body_offset;
 	int pending_send_end_stream;
 	int close_after_send;
+	time_t send_stall_since; /* 0: not stalled; set when a zero window blocks pending data */
 	void *ex_data;
 	struct hlist_node hash_node;
 	struct list_head node;
@@ -162,6 +178,8 @@ struct http2_ctx {
 	int io_closed; /* set by http2_ctx_disconnect, no more bio calls */
 	int handshake_complete;
 	int settings_received;
+	uint32_t settings_tokens;       /* Token bucket for incoming non-ACK SETTINGS, scaled by 1000. */
+	uint64_t settings_refill_ms;    /* Monotonic timestamp of last token refill. */
 	int preface_received; /* Server: has received client preface */
 	uint32_t next_stream_id;
 	uint32_t max_local_stream_id_seen;
@@ -173,6 +191,8 @@ struct http2_ctx {
 	uint32_t peer_max_header_list_size;
 	int send_initial_window_size;
 	int recv_initial_window_size;
+	int send_stall_timeout;       /* seconds; 0 = disabled */
+	time_t conn_send_stall_since; /* 0: connection send is not stalled */
 	int active_local_streams;
 	int active_peer_streams;
 	struct http2_settings settings; /* Local settings advertised to the peer. */
@@ -227,8 +247,49 @@ static int http2_send_rst_stream(struct http2_ctx *ctx, uint32_t stream_id, uint
 static void _http2_free_headers(struct http2_stream *stream);
 static struct http2_stream *_http2_find_stream(struct http2_ctx *ctx, uint32_t stream_id);
 static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value);
+static int _http2_stream_add_header_limited(struct http2_stream *stream, const char *name, const char *value);
 
 /* Utility functions */
+static uint64_t _http2_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static int _http2_settings_rate_limit(struct http2_ctx *ctx)
+{
+	uint64_t now = _http2_monotonic_ms();
+	uint64_t elapsed;
+	uint64_t refill;
+	uint32_t burst = HTTP2_SETTINGS_BURST * HTTP2_SETTINGS_TOKEN_SCALE;
+	uint32_t cost = HTTP2_SETTINGS_TOKEN_SCALE;
+
+	if (now < ctx->settings_refill_ms) {
+		ctx->settings_refill_ms = now;
+	}
+	elapsed = now - ctx->settings_refill_ms;
+	ctx->settings_refill_ms = now;
+
+	/* rate_per_sec * scale per second == rate_per_sec scaled tokens per ms. */
+	refill = elapsed * (uint64_t)HTTP2_SETTINGS_RATE_PER_SEC;
+	if (refill >= (uint64_t)burst - ctx->settings_tokens) {
+		ctx->settings_tokens = burst;
+	} else {
+		ctx->settings_tokens += (uint32_t)refill;
+	}
+
+	if (ctx->settings_tokens < cost) {
+		return -1;
+	}
+	ctx->settings_tokens -= cost;
+	return 0;
+}
+
 static int _http2_is_local_stream_id(struct http2_ctx *ctx, uint32_t stream_id)
 {
 	if (stream_id == 0) {
@@ -308,30 +369,15 @@ static void _http2_clear_continuation(struct http2_ctx *ctx)
 	ctx->continuation_refuse_stream = 0;
 }
 
-static void _http2_init_tmp_stream(struct http2_ctx *ctx, struct http2_stream *stream, uint32_t stream_id)
-{
-	memset(stream, 0, sizeof(*stream));
-	stream->ctx = ctx;
-	stream->stream_id = stream_id;
-	stream->state = HTTP2_STREAM_IDLE;
-	INIT_LIST_HEAD(&stream->header_list.list);
-	hash_init(stream->header_map);
-}
-
-static void _http2_free_tmp_stream(struct http2_stream *stream)
-{
-	_http2_free_headers(stream);
-}
-
 static int _http2_append_header_block(struct http2_ctx *ctx, const uint8_t *data, int len)
 {
 	if (ctx == NULL || len < 0 || (len > 0 && data == NULL)) {
 		return -1;
 	}
 
-	/* Local resource-protection limit (advertised to the peer via
-	 * SETTINGS_MAX_HEADER_LIST_SIZE): reject header blocks that would exceed
-	 * HTTP2_MAX_HEADER_BLOCK_SIZE, guarding against decompression/header DoS. */
+	/* Local resource-protection limit on the compressed HPACK block buffer.
+	 * This is independent of SETTINGS_MAX_HEADER_LIST_SIZE, whose value is
+	 * defined over the uncompressed header list (RFC 7540 Section 6.5.2). */
 	if (ctx->header_block_len > HTTP2_MAX_HEADER_BLOCK_SIZE - len) {
 		return -1;
 	}
@@ -373,7 +419,7 @@ static int _http2_on_header(void *ctx, const char *name, const char *value)
 	if (!stream) {
 		return -1;
 	}
-	return _http2_stream_add_header(stream, name, value);
+	return _http2_stream_add_header_limited(stream, name, value);
 }
 
 static void _http2_free_headers(struct http2_stream *stream)
@@ -389,15 +435,39 @@ static void _http2_free_headers(struct http2_stream *stream)
 	}
 
 	hash_init(stream->header_map);
+	stream->header_list_size = 0;
+	stream->header_list_limit_exceeded = 0;
 }
 
-static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value)
+static int _http2_stream_add_header_internal(struct http2_stream *stream, const char *name, const char *value,
+											 int enforce_limit)
 {
 	uint32_t key = 0;
 	struct http_head_fields *fields = NULL;
+	size_t name_len = 0;
+	size_t value_len = 0;
+	size_t header_size = 0;
 
 	if (name == NULL || value == NULL) {
 		return -1;
+	}
+
+	if (enforce_limit) {
+		if (stream->header_list_limit_exceeded) {
+			return 0;
+		}
+		name_len = strlen(name);
+		value_len = strlen(value);
+		if (value_len > SIZE_MAX - 32 || name_len > SIZE_MAX - value_len - 32) {
+			stream->header_list_limit_exceeded = 1;
+			return 0;
+		}
+		header_size = name_len + value_len + 32;
+		if (stream->header_list_size > (size_t)HTTP2_MAX_HEADER_LIST_SIZE ||
+			header_size > (size_t)HTTP2_MAX_HEADER_LIST_SIZE - stream->header_list_size) {
+			stream->header_list_limit_exceeded = 1;
+			return 0;
+		}
 	}
 
 	fields = zalloc(1, sizeof(*fields));
@@ -417,8 +487,21 @@ static int _http2_stream_add_header(struct http2_stream *stream, const char *nam
 	list_add_tail(&fields->list, &stream->header_list.list);
 	key = hash_string_case(name);
 	hash_add(stream->header_map, &fields->node, key);
+	if (enforce_limit) {
+		stream->header_list_size += header_size;
+	}
 
 	return 0;
+}
+
+static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value)
+{
+	return _http2_stream_add_header_internal(stream, name, value, 0);
+}
+
+static int _http2_stream_add_header_limited(struct http2_stream *stream, const char *name, const char *value)
+{
+	return _http2_stream_add_header_internal(stream, name, value, 1);
 }
 
 static const char *_http2_stream_get_header_value(struct http2_stream *stream, const char *name)
@@ -698,11 +781,11 @@ static int _http2_send_settings(struct http2_ctx *ctx, int ack)
 		write_uint32(frame + offset + 2, HTTP2_DEFAULT_MAX_FRAME_SIZE);
 		offset += 6;
 
-		/* SETTINGS_MAX_HEADER_LIST_SIZE: advertise the local resource limit so the
-		 * peer can avoid sending header blocks larger than we are prepared to accept
-		 * (HTTP2_MAX_HEADER_BLOCK_SIZE, see _http2_append_header_block). */
+		/* SETTINGS_MAX_HEADER_LIST_SIZE: maximum uncompressed header list size
+		 * accepted from the peer (RFC 7540 Section 6.5.2). The same value is
+		 * enforced locally while adding decoded headers to a stream. */
 		write_uint32(frame + offset, (HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE << 16) | 0);
-		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_BLOCK_SIZE);
+		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_LIST_SIZE);
 		offset += 6;
 
 		if (ctx->settings.max_concurrent_streams > 0) {
@@ -900,6 +983,7 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 	stream->stream_id = stream_id;
 	stream->state = HTTP2_STREAM_IDLE;
 	stream->headers_sent = 0;
+	stream->send_stall_since = 0;
 
 	/* Determine if stream is accepted (locally initiated) or needs accept (peer initiated) */
 	if (ctx->is_client) {
@@ -1016,6 +1100,51 @@ static void _http2_stream_clear_pending_send(struct http2_stream *stream)
 	stream->pending_send_body_len = 0;
 	stream->pending_send_body_offset = 0;
 	stream->pending_send_end_stream = 0;
+	stream->send_stall_since = 0;
+}
+
+static int _http2_send_is_blocked(struct http2_ctx *ctx, struct http2_stream *stream)
+{
+	return _http2_stream_has_pending_send(stream) &&
+		(stream->send_window_size <= 0 || ctx->send_conn_window_size <= 0);
+}
+
+static void _http2_stream_update_stall(struct http2_ctx *ctx, struct http2_stream *stream)
+{
+	if (_http2_send_is_blocked(ctx, stream)) {
+		if (stream->send_stall_since == 0) {
+			time(&stream->send_stall_since);
+		}
+	} else {
+		stream->send_stall_since = 0;
+	}
+}
+
+static int _http2_ctx_conn_send_blocked(struct http2_ctx *ctx)
+{
+	struct http2_stream *stream;
+
+	if (ctx->send_conn_window_size > 0) {
+		return 0;
+	}
+	list_for_each_entry(stream, &ctx->streams, node)
+	{
+		if (_http2_stream_has_pending_send(stream)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void _http2_ctx_update_conn_stall(struct http2_ctx *ctx)
+{
+	if (_http2_ctx_conn_send_blocked(ctx)) {
+		if (ctx->conn_send_stall_since == 0) {
+			time(&ctx->conn_send_stall_since);
+		}
+	} else {
+		ctx->conn_send_stall_since = 0;
+	}
 }
 
 static void _http2_stream_mark_end_sent(struct http2_stream *stream)
@@ -1046,6 +1175,7 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 		int to_send = remain;
 
 		if (stream->send_window_size <= 0 || ctx->send_conn_window_size <= 0) {
+			_http2_stream_update_stall(ctx, stream);
 			errno = EAGAIN;
 			return -1;
 		}
@@ -1059,6 +1189,7 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 			to_send = ctx->peer_max_frame_size;
 		}
 		if (to_send <= 0) {
+			_http2_stream_update_stall(ctx, stream);
 			errno = EAGAIN;
 			return -1;
 		}
@@ -1068,6 +1199,7 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 										 stream->pending_send_body + stream->pending_send_body_offset, to_send,
 										 end_stream);
 		if (ret < 0) {
+			_http2_stream_update_stall(ctx, stream);
 			return ret;
 		}
 
@@ -1083,6 +1215,7 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 	if (stream->pending_send_end_stream && !stream->end_stream_sent) {
 		int ret = _http2_send_data_frame(ctx, stream->stream_id, NULL, 0, 1);
 		if (ret < 0) {
+			_http2_stream_update_stall(ctx, stream);
 			return ret;
 		}
 		_http2_stream_mark_end_sent(stream);
@@ -1102,6 +1235,11 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 
 	if (stream->end_stream_sent || stream->pending_send_end_stream) {
 		errno = EPIPE;
+		return -1;
+	}
+
+	if (len > HTTP2_MAX_PENDING_SEND_BODY - stream->pending_send_body_len) {
+		errno = ENOSPC;
 		return -1;
 	}
 
@@ -1153,7 +1291,9 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 			continue;
 		}
 
-		if (_http2_stream_flush_pending_send(stream) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		int ret = _http2_stream_flush_pending_send(stream);
+		_http2_stream_update_stall(ctx, stream);
+		if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 			continue;
 		}
 
@@ -1161,6 +1301,99 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 			_http2_remove_stream(stream, 1);
 		}
 	}
+	_http2_ctx_update_conn_stall(ctx);
+}
+
+/* Drop a stream whose pending body hit the hard limit: RST first, then discard
+ * the buffered bytes so nothing stale can be flushed afterwards. */
+static void _http2_stream_drop_on_send_limit(struct http2_ctx *ctx, struct http2_stream *stream)
+{
+	if (errno != ENOSPC) {
+		return;
+	}
+
+	if (stream->headers_sent) {
+		http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
+	}
+	_http2_stream_clear_pending_send(stream);
+	stream->close_after_send = 0;
+	stream->state = HTTP2_STREAM_CLOSED;
+	stream->ex_data = NULL;
+
+	http2_stream_get(stream);
+	_http2_remove_stream(stream, 1);
+	http2_stream_put(stream);
+}
+
+int http2_ctx_check_send_stall(struct http2_ctx *ctx, time_t now)
+{
+	struct http2_stream *stream, *tmp;
+
+	if (!ctx) {
+		return 0;
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->status < 0 || ctx->send_stall_timeout <= 0) {
+		pthread_mutex_unlock(&ctx->mutex);
+		return 0;
+	}
+
+	/* Capture before per-stream resets below: a zero connection window is a
+	 * connection error even if all stuck streams are reset in this tick. */
+	int conn_stall_expired = ctx->conn_send_stall_since != 0 &&
+		now - ctx->conn_send_stall_since >= ctx->send_stall_timeout;
+
+	/* Per-stream timeout: reset the stream and release its queued body. */
+	list_for_each_entry_safe(stream, tmp, &ctx->streams, node)
+	{
+		if (stream->send_stall_since == 0 ||
+			now - stream->send_stall_since < ctx->send_stall_timeout) {
+			continue;
+		}
+		if (!_http2_send_is_blocked(ctx, stream)) {
+			stream->send_stall_since = 0;
+			continue;
+		}
+
+		if (stream->headers_sent) {
+			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
+		}
+		_http2_stream_clear_pending_send(stream);
+		stream->close_after_send = 0;
+		stream->state = HTTP2_STREAM_CLOSED;
+		stream->ex_data = NULL;
+
+		http2_stream_get(stream);
+		_http2_remove_stream(stream, 1);
+		http2_stream_put(stream);
+	}
+
+	/* Connection-level timeout: GOAWAY, drop every queued body, tear down. */
+	if (conn_stall_expired && ctx->send_conn_window_size <= 0) {
+		_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR,
+						   (const uint8_t *)"send window stalled", sizeof("send window stalled") - 1);
+
+		list_for_each_entry_safe(stream, tmp, &ctx->streams, node)
+		{
+			_http2_stream_clear_pending_send(stream);
+			stream->close_after_send = 0;
+		}
+
+		free(ctx->pending_write_buffer);
+		ctx->pending_write_buffer = NULL;
+		ctx->pending_write_len = 0;
+		ctx->pending_write_capacity = 0;
+		ctx->want_write = 0;
+		ctx->want_read = 0;
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		http2_ctx_disconnect(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		return -1;
+	}
+
+	pthread_mutex_unlock(&ctx->mutex);
+	return 0;
 }
 
 static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len, uint8_t flags)
@@ -1219,11 +1452,13 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		return -1;
 	}
 
-	/* Limit body buffer to 1MB to prevent OOM DOS */
-	if (stream->body_buffer_len + len > 1024 * 1024) {
+	/* Limit body buffer to 10KB to prevent OOM DOS 
+	 * The data processing layer will trim it to 4096B,
+	 * so there is no need to reserve a large buffer here.*/
+	if (stream->body_buffer_len + len > 10 * 1024) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
-		ctx->status = HTTP2_ERR_PROTOCOL;
-		return -1;
+		_http2_mark_stream_reset(stream);
+		return 0;
 	}
 
 	/* Check flow control (RFC 9113 Section 5.2): exceeding the connection-level
@@ -1303,10 +1538,8 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len,
 										uint8_t flags, uint8_t frame_type)
 {
-	struct http2_stream tmp_stream;
 	struct http2_stream *stream = NULL;
 	int refuse_stream = 0;
-	int use_tmp_stream = 0;
 
 	if (stream_id == 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
@@ -1374,9 +1607,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		}
 
 		if (refuse_stream) {
-			_http2_init_tmp_stream(ctx, &tmp_stream, stream_id);
-			stream = &tmp_stream;
-			use_tmp_stream = 1;
+			/* Decoded for HPACK state only; no stream object is created. */
 		} else {
 			stream = _http2_create_stream(ctx, stream_id);
 			if (!stream) {
@@ -1394,7 +1625,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	/* Clear old headers only if this is a new HEADERS frame */
-	if (frame_type == HTTP2_FRAME_HEADERS) {
+	if (frame_type == HTTP2_FRAME_HEADERS && !refuse_stream) {
 		_http2_free_headers(stream);
 	}
 
@@ -1411,36 +1642,36 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 			ctx->continuation_active = 1;
 			ctx->continuation_refuse_stream = refuse_stream;
 		}
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 
 	uint8_t headers_flags = frame_type == HTTP2_FRAME_CONTINUATION ? ctx->continuation_flags : flags;
+	hpack_on_header_fn on_header = refuse_stream ? NULL : _http2_on_header;
+	void *on_header_ctx = refuse_stream ? NULL : stream;
 	if (ctx->header_block_len > 0) {
-		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, _http2_on_header,
-								 stream) < 0) {
+		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, on_header,
+								 on_header_ctx) < 0) {
 			/* RFC 9113 Section 4.3: an invalid HPACK representation (including a dynamic
 			 * table size update above the advertised limit) is a connection error, so
 			 * signal GOAWAY rather than a stream-local RST_STREAM. */
 			_http2_send_goaway(ctx, 0, HTTP2_RST_COMPRESSION_ERROR, NULL, 0);
 			ctx->status = HTTP2_ERR_PROTOCOL;
 			_http2_clear_continuation(ctx);
-			if (use_tmp_stream) {
-				_http2_free_tmp_stream(&tmp_stream);
-			}
 			return -1;
 		}
 	}
 
 	_http2_clear_continuation(ctx);
 
+	if (!refuse_stream && stream && stream->header_list_limit_exceeded) {
+		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+		_http2_free_headers(stream);
+		_http2_mark_stream_reset(stream);
+		return 0;
+	}
+
 	if (refuse_stream) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 
@@ -1481,14 +1712,31 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 		return 0;
 	}
 
+	if (_http2_settings_rate_limit(ctx) < 0) {
+		_http2_send_goaway(ctx, 0, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		return -1;
+	}
+
 	if (len < 0 || len % 6 != 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
 		ctx->status = HTTP2_ERR_PROTOCOL;
 		return -1;
 	}
 
-	/* Process settings */
 	int offset = 0;
+	int have_header_table_size = 0;
+	uint32_t header_table_size = 0;
+	int have_max_concurrent_streams = 0;
+	uint32_t max_concurrent_streams = 0;
+	int have_initial_window_size = 0;
+	uint32_t initial_window_size = 0;
+	int have_max_frame_size = 0;
+	uint32_t max_frame_size = 0;
+	int have_max_header_list_size = 0;
+	uint32_t max_header_list_size = 0;
+
+	/* Merge duplicate settings; the last value wins and is applied once. */
 	while (offset + 6 <= len) {
 		uint16_t id = (data[offset] << 8) | data[offset + 1];
 		uint32_t value = read_uint32(data + offset + 2);
@@ -1499,15 +1747,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			if (value > HTTP2_MAX_HEADER_TABLE_SIZE) {
 				value = HTTP2_MAX_HEADER_TABLE_SIZE;
 			}
-			if (value != ctx->encoder.max_dynamic_table_size) {
-				/* Track the shrink so the next header block signals the decoder to
-				 * evict the same entries the encoder evicted (RFC 7541 Section 4.2). */
-				if (value < ctx->encoder.min_dynamic_table_size) {
-					ctx->encoder.min_dynamic_table_size = value;
-				}
-				hpack_resize_dynamic_table(&ctx->encoder, value);
-				ctx->encoder.table_size_update_pending = 1;
-			}
+			header_table_size = value;
+			have_header_table_size = 1;
 			break;
 		case HTTP2_SETTINGS_ENABLE_PUSH:
 			if (value > 1) {
@@ -1522,7 +1763,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			}
 			break;
 		case HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
-			ctx->peer_max_concurrent_streams = value;
+			max_concurrent_streams = value;
+			have_max_concurrent_streams = 1;
 			break;
 		case HTTP2_SETTINGS_INITIAL_WINDOW_SIZE:
 			if (value > INT_MAX) {
@@ -1530,21 +1772,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			{
-				int delta = (int)value - ctx->send_initial_window_size;
-				struct http2_stream *stream = NULL;
-				ctx->send_initial_window_size = (int)value;
-				list_for_each_entry(stream, &ctx->streams, node)
-				{
-					if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
-						(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
-						_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
-						ctx->status = HTTP2_ERR_PROTOCOL;
-						return -1;
-					}
-					stream->send_window_size += delta;
-				}
-			}
+			initial_window_size = value;
+			have_initial_window_size = 1;
 			break;
 		case HTTP2_SETTINGS_MAX_FRAME_SIZE:
 			if (value < 16384 || value > 16777215) {
@@ -1552,14 +1781,58 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			ctx->peer_max_frame_size = value;
+			max_frame_size = value;
+			have_max_frame_size = 1;
 			break;
 		case HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
-			ctx->peer_max_header_list_size = value;
+			max_header_list_size = value;
+			have_max_header_list_size = 1;
 			break;
 		default:
 			break;
 		}
+	}
+
+	if (have_header_table_size && header_table_size != ctx->encoder.max_dynamic_table_size) {
+		/* Track the shrink so the next header block signals the decoder to
+		 * evict the same entries the encoder evicted (RFC 7541 Section 4.2). */
+		if (header_table_size < ctx->encoder.min_dynamic_table_size) {
+			ctx->encoder.min_dynamic_table_size = header_table_size;
+		}
+		hpack_resize_dynamic_table(&ctx->encoder, header_table_size);
+		ctx->encoder.table_size_update_pending = 1;
+	}
+
+	if (have_max_concurrent_streams) {
+		ctx->peer_max_concurrent_streams = max_concurrent_streams;
+	}
+
+	if (have_initial_window_size) {
+		int delta = (int)initial_window_size - ctx->send_initial_window_size;
+		if (delta != 0) {
+			struct http2_stream *stream = NULL;
+			ctx->send_initial_window_size = (int)initial_window_size;
+			list_for_each_entry(stream, &ctx->streams, node)
+			{
+				if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
+					(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
+					_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+					ctx->status = HTTP2_ERR_PROTOCOL;
+					return -1;
+				}
+				stream->send_window_size += delta;
+				_http2_stream_update_stall(ctx, stream);
+			}
+			_http2_ctx_update_conn_stall(ctx);
+		}
+	}
+
+	if (have_max_frame_size) {
+		ctx->peer_max_frame_size = max_frame_size;
+	}
+
+	if (have_max_header_list_size) {
+		ctx->peer_max_header_list_size = max_header_list_size;
 	}
 
 	/* Send SETTINGS ACK */
@@ -2017,9 +2290,13 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	ctx->recv_conn_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->peer_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
 	ctx->local_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
-	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_BLOCK_SIZE;
+	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_LIST_SIZE;
 	ctx->send_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->recv_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
+	ctx->settings_tokens = HTTP2_SETTINGS_BURST * HTTP2_SETTINGS_TOKEN_SCALE;
+	ctx->settings_refill_ms = _http2_monotonic_ms();
+	ctx->send_stall_timeout = params->settings ? params->settings->send_stall_timeout : 0;
+	ctx->conn_send_stall_since = 0;
 	ctx->active_local_streams = 0;
 	ctx->active_peer_streams = 0;
 	ctx->peer_max_concurrent_streams = UINT32_MAX;
@@ -2666,6 +2943,7 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 
 	if (_http2_stream_has_pending_send(stream)) {
 		if (_http2_stream_queue_send_body(stream, data, len, end_stream) != 0) {
+			_http2_stream_drop_on_send_limit(ctx, stream);
 			pthread_mutex_unlock(&ctx->mutex);
 			return -1;
 		}
@@ -2673,6 +2951,8 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 			pthread_mutex_unlock(&ctx->mutex);
 			return -1;
 		}
+		_http2_stream_update_stall(ctx, stream);
+		_http2_ctx_update_conn_stall(ctx);
 		pthread_mutex_unlock(&ctx->mutex);
 		return len;
 	}
@@ -2704,9 +2984,12 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 
 		if (stream->send_window_size <= 0 || ctx->send_conn_window_size <= 0) {
 			if (_http2_stream_queue_send_body(stream, data + total_sent, len, end_stream) != 0) {
+				_http2_stream_drop_on_send_limit(ctx, stream);
 				pthread_mutex_unlock(&ctx->mutex);
 				return -1;
 			}
+			_http2_stream_update_stall(ctx, stream);
+			_http2_ctx_update_conn_stall(ctx);
 			pthread_mutex_unlock(&ctx->mutex);
 			return total_sent + len;
 		}
@@ -2723,9 +3006,12 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 		}
 		if (to_send <= 0) {
 			if (_http2_stream_queue_send_body(stream, data + total_sent, len, end_stream) != 0) {
+				_http2_stream_drop_on_send_limit(ctx, stream);
 				pthread_mutex_unlock(&ctx->mutex);
 				return -1;
 			}
+			_http2_stream_update_stall(ctx, stream);
+			_http2_ctx_update_conn_stall(ctx);
 			pthread_mutex_unlock(&ctx->mutex);
 			return total_sent + len;
 		}
@@ -2735,9 +3021,12 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 		if (ret < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
 				if (_http2_stream_queue_send_body(stream, data + total_sent, len, end_stream) != 0) {
+					_http2_stream_drop_on_send_limit(ctx, stream);
 					pthread_mutex_unlock(&ctx->mutex);
 					return -1;
 				}
+				_http2_stream_update_stall(ctx, stream);
+				_http2_ctx_update_conn_stall(ctx);
 				pthread_mutex_unlock(&ctx->mutex);
 				return total_sent + len;
 			}
@@ -2767,7 +3056,7 @@ static int http2_decompress_data(const uint8_t *compressed, int compressed_len, 
 	z_stream strm;
 	int ret;
 	int window_bits = is_gzip ? (15 + 16) : 15;        /* 15+16 for gzip, 15 for deflate */
-	const int MAX_DECOMPRESSED_SIZE = 1 * 1024 * 1024; /* 10MB limit to prevent DOS */
+	const int MAX_DECOMPRESSED_SIZE = 10 * 1024; /* 10KB limit to prevent DOS */
 
 	/* Allocate initial output buffer */
 	int out_size = safe_buffer_size(compressed_len, 4);

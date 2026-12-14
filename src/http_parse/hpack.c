@@ -1,5 +1,6 @@
 #include "hpack.h"
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -305,60 +306,94 @@ static const struct huffman_decode_entry huffman_table[] = {
 };
 
 #define HUFFMAN_TABLE_SIZE (sizeof(huffman_table) / sizeof(huffman_table[0]))
+#define HUFFMAN_MAX_CODE_BITS 30
+#define HUFFMAN_NODE_INVALID (-1)
+#define HUFFMAN_NODE_COUNT (1 + HUFFMAN_TABLE_SIZE * HUFFMAN_MAX_CODE_BITS)
 
-/* Huffman decoder using bit-by-bit decoding */
+struct huffman_decode_node {
+	int32_t child[2];
+	int16_t symbol;
+};
+
+static struct huffman_decode_node huffman_decode_tree[HUFFMAN_NODE_COUNT];
+static pthread_once_t huffman_decode_tree_once = PTHREAD_ONCE_INIT;
+
+static void huffman_decode_tree_init(void)
+{
+	size_t next_node = 1;
+	size_t i;
+
+	huffman_decode_tree[0].child[0] = HUFFMAN_NODE_INVALID;
+	huffman_decode_tree[0].child[1] = HUFFMAN_NODE_INVALID;
+	huffman_decode_tree[0].symbol = -1;
+
+	for (i = 0; i < HUFFMAN_TABLE_SIZE; i++) {
+		int node = 0;
+		int bit;
+
+		for (bit = huffman_table[i].nbits - 1; bit >= 0; bit--) {
+			int branch = (huffman_table[i].bits >> bit) & 1;
+			int child = huffman_decode_tree[node].child[branch];
+
+			if (child == HUFFMAN_NODE_INVALID) {
+				if (next_node >= HUFFMAN_NODE_COUNT) {
+					return;
+				}
+				child = (int)next_node++;
+				huffman_decode_tree[child].child[0] = HUFFMAN_NODE_INVALID;
+				huffman_decode_tree[child].child[1] = HUFFMAN_NODE_INVALID;
+				huffman_decode_tree[child].symbol = -1;
+				huffman_decode_tree[node].child[branch] = child;
+			}
+
+			node = child;
+		}
+
+		huffman_decode_tree[node].symbol = (int16_t)huffman_table[i].symbol;
+	}
+}
+
+/* Huffman decoder using prefix tree decoding */
 static int hpack_decode_huffman(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len)
 {
 	size_t dst_pos = 0;
-	uint64_t bits = 0;
-	int nbits = 0;
+	int node = 0;
+	uint32_t partial_code = 0;
+	int pending_bits = 0;
 	size_t i;
 
+	pthread_once(&huffman_decode_tree_once, huffman_decode_tree_init);
+
 	for (i = 0; i < src_len; i++) {
-		if (nbits > 56) {
-			/* Bit buffer would overflow on next byte */
-			return -1;
-		}
-		bits = (bits << 8) | src[i];
-		nbits += 8;
+		int bit;
 
-		/* Try to decode symbols */
-		while (nbits >= 5) { /* Minimum code length is 5 bits */
-			int found = 0;
-			int len;
+		for (bit = 7; bit >= 0; bit--) {
+			int branch = (src[i] >> bit) & 1;
 
-			/* Try different code lengths from longest to shortest for current bits */
-			for (len = (nbits > 30 ? 30 : nbits); len >= 5; len--) {
-				uint32_t code = (uint32_t)((bits >> (nbits - len)) & (((uint64_t)1 << len) - 1));
-				size_t j;
-
-				/* Search for matching code in table */
-				for (j = 0; j < HUFFMAN_TABLE_SIZE; j++) {
-					if (huffman_table[j].nbits == (uint8_t)len && huffman_table[j].bits == code) {
-						if (dst_pos >= dst_len) {
-							return -1;
-						}
-						dst[dst_pos++] = huffman_table[j].symbol;
-						nbits -= len;
-						bits &= (((uint64_t)1 << nbits) - 1); /* Clear decoded bits */
-						found = 1;
-						break;
-					}
-				}
-
-				if (found) {
-					break;
-				}
+			node = huffman_decode_tree[node].child[branch];
+			if (node == HUFFMAN_NODE_INVALID) {
+				return -1;
 			}
 
-			if (!found) {
-				break; /* Need more bits */
+			partial_code = (partial_code << 1) | (uint32_t)branch;
+			pending_bits++;
+
+			if (huffman_decode_tree[node].symbol >= 0) {
+				if (dst && dst_pos >= dst_len) {
+					return -1;
+				}
+				if (dst) {
+					dst[dst_pos++] = (uint8_t)huffman_decode_tree[node].symbol;
+				}
+				node = 0;
+				partial_code = 0;
+				pending_bits = 0;
 			}
 		}
 	}
 
 	/* RFC 7541 5.2: padding is at most 7 bits and must be the EOS prefix (all 1s) */
-	if (nbits > 7 || bits != (((uint64_t)1 << nbits) - 1)) {
+	if (pending_bits > 7 || partial_code != (((uint32_t)1 << pending_bits) - 1)) {
 		return -1;
 	}
 
@@ -393,6 +428,18 @@ static int hpack_decode_string(const uint8_t *data, size_t data_len, char **str)
 		/* Huffman decoding */
 		size_t decoded_capacity;
 
+		/* Validate the Huffman encoding without materializing the string. */
+		if (str == NULL) {
+			if (string_len > ((size_t)INT_MAX - 1) / 2) {
+				return -1;
+			}
+			int decoded_len = hpack_decode_huffman(data + offset, string_len, NULL, 0);
+			if (decoded_len < 0) {
+				return -1;
+			}
+			return (int)offset;
+		}
+
 		/* Bound the 2x buffer used for decoded output. */
 		if (string_len > ((size_t)INT_MAX - 1) / 2 || string_len > (SIZE_MAX - 1) / 2) {
 			return -1;
@@ -420,6 +467,10 @@ static int hpack_decode_string(const uint8_t *data, size_t data_len, char **str)
 		free(decoded);
 	} else {
 		/* Literal string */
+		if (str == NULL) {
+			return (int)offset;
+		}
+
 		*str = malloc(string_len + 1);
 		if (*str == NULL) {
 			return -1;
@@ -769,8 +820,10 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 			}
 			offset += ret;
 
-			name = static_name;
-			value = static_value;
+			if (on_header) {
+				name = static_name;
+				value = static_value;
+			}
 			header_field_seen = 1;
 		} else if ((data[offset] & 0x40) != 0) {
 			/* Literal with incremental indexing */
@@ -847,9 +900,12 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 				if (hpack_get_entry(hpack, index, &static_name, &static_value) < 0) {
 					return -1;
 				}
-				name = static_name;
+				if (on_header) {
+					name = static_name;
+				}
 			} else {
-				ret = hpack_decode_string(data + offset, (size_t)(data_len - offset), &allocated_name);
+				ret = hpack_decode_string(data + offset, (size_t)(data_len - offset),
+										  on_header ? &allocated_name : NULL);
 				if (ret < 0) {
 					return -1;
 				}
@@ -857,7 +913,8 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 				name = allocated_name;
 			}
 
-			ret = hpack_decode_string(data + offset, (size_t)(data_len - offset), &allocated_value);
+			ret = hpack_decode_string(data + offset, (size_t)(data_len - offset),
+									  on_header ? &allocated_value : NULL);
 			if (ret < 0) {
 				free(allocated_name);
 				return -1;
@@ -867,8 +924,8 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 			header_field_seen = 1;
 		}
 
-		/* Add header to stream */
-		if (on_header(ctx, name, value) < 0) {
+		/* Add header to stream; NULL callback means state-only decoding. */
+		if (on_header && on_header(ctx, name, value) < 0) {
 			free(allocated_name);
 			free(allocated_value);
 			return -1;
