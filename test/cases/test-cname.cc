@@ -196,54 +196,113 @@ server 127.0.0.1:61053
 
 TEST_F(Cname, mutual_loop_servfail)
 {
-	smartdns::TempFile file_a;
-	smartdns::TempFile file_b;
-	file_a.Write("a.abc.com\n");
-	file_b.Write("b.abc.com\n");
+	smartdns::MockServer server_upstream;
 	smartdns::Server server;
-	ASSERT_TRUE(server.Start("domain-set -name loop-a -file " + file_a.GetPath() + "\n" +
-							 "domain-set -name loop-b -file " + file_b.GetPath() + "\n" + R"""(bind [::]:60053
-cname /domain-set:loop-a/b.abc.com
-cname /domain-set:loop-b/a.abc.com
+
+	int upstream_queries = 0;
+	server_upstream.Start("udp://0.0.0.0:61053", [&](struct smartdns::ServerRequestContext *request) {
+		upstream_queries++;
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "1.2.3.4", 600);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+cname /a.test/b.test
+cname /b.test/a.test
 server 127.0.0.1:61053
-)"""));
+cache-persist no
+)""");
 	smartdns::Client client;
-	ASSERT_TRUE(client.Query("a.abc.com", 60053));
+	ASSERT_TRUE(client.Query("a.test", 60053));
 	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	ASSERT_TRUE(client.Query("b.test", 60053));
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	EXPECT_EQ(upstream_queries, 0);
 }
 
-TEST_F(Cname, suffix_loop_servfail)
+TEST_F(Cname, three_hop_loop_servfail)
 {
-	smartdns::TempFile file_a;
-	smartdns::TempFile file_def;
-	file_a.Write("a.abc.com\n");
-	file_def.Write("def.com\n");
+	smartdns::MockServer server_upstream;
 	smartdns::Server server;
-	ASSERT_TRUE(server.Start("domain-set -name loop-a -file " + file_a.GetPath() + "\n" +
-							 "domain-set -name loop-def -file " + file_def.GetPath() + "\n" + R"""(bind [::]:60053
-cname /domain-set:loop-a/b.def.com
-cname /domain-set:loop-def/a.abc.com
+
+	int upstream_queries = 0;
+	server_upstream.Start("udp://0.0.0.0:61053", [&](struct smartdns::ServerRequestContext *request) {
+		upstream_queries++;
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "1.2.3.4", 600);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+cname /a.test/b.test
+cname /b.test/c.test
+cname /c.test/a.test
 server 127.0.0.1:61053
-)"""));
+cache-persist no
+)""");
 	smartdns::Client client;
-	ASSERT_TRUE(client.Query("a.abc.com", 60053));
+	ASSERT_TRUE(client.Query("a.test", 60053));
 	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	EXPECT_EQ(upstream_queries, 0);
 }
 
-TEST_F(Cname, suffix_loop_two_rules_servfail)
+TEST_F(Cname, cross_domain_return_with_ignore_not_loop)
 {
-	smartdns::TempFile file_abc;
-	smartdns::TempFile file_def;
-	file_abc.Write("abc.com\n");
-	file_def.Write("def.com\n");
+	smartdns::MockServer server_upstream;
 	smartdns::Server server;
-	ASSERT_TRUE(server.Start("domain-set -name loop-abc -file " + file_abc.GetPath() + "\n" +
-							 "domain-set -name loop-def -file " + file_def.GetPath() + "\n" + R"""(bind [::]:60053
-cname /domain-set:loop-abc/b.def.com
-cname /domain-set:loop-def/a.abc.com
+
+	server_upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "4.5.6.7", 600);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+cname /a.com/proxy.b.com
+cname /proxy.b.com/origin.a.com
+cname /origin.a.com/-
 server 127.0.0.1:61053
-)"""));
+)""");
 	smartdns::Client client;
-	ASSERT_TRUE(client.Query("abc.com", 60053));
-	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	ASSERT_TRUE(client.Query("a.com", 60053));
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 2);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "proxy.b.com.");
+	EXPECT_EQ(client.GetAnswer()[1].GetData(), "4.5.6.7");
+}
+
+TEST_F(Cname, upstream_records_out_of_chain_order)
+{
+	smartdns::MockServer server_upstream;
+	smartdns::Server server;
+
+	server_upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+
+		dns_add_domain(request->response_packet, request->domain.c_str(), request->qtype, request->qclass);
+		/* the last hop is listed first */
+		dns_add_CNAME(request->response_packet, DNS_RRS_AN, "b.example", 300, "c.example");
+		dns_add_CNAME(request->response_packet, DNS_RRS_AN, "a.example", 300, "b.example");
+		unsigned char addr[4] = {1, 2, 3, 4};
+		dns_add_A(request->response_packet, DNS_RRS_AN, "c.example", 300, addr);
+		request->response_packet->head.rcode = DNS_RC_NOERROR;
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+speed-check-mode none
+)""");
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.example", 60053));
+	std::cout << client.GetResult() << std::endl;
+	ASSERT_EQ(client.GetAnswerNum(), 2);
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.example");
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "c.example.");
+	EXPECT_EQ(client.GetAnswer()[1].GetName(), "c.example");
+	EXPECT_EQ(client.GetAnswer()[1].GetData(), "1.2.3.4");
 }
