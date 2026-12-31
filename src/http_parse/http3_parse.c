@@ -313,8 +313,8 @@ static int _http3_build_headers_payload(struct http_head *http_head, uint8_t *bu
 		int request_path_buffer_len = sizeof(request_path);
 
 		int request_path_len = snprintf(request_path, sizeof(request_path), "%s", http_head->url);
-		if (request_path_len < 0) {
-			return -1;
+		if (request_path_len < 0 || request_path_len >= (int)sizeof(request_path)) {
+			return -3;
 		}
 
 		request_path_buffer += request_path_len;
@@ -329,6 +329,10 @@ static int _http3_build_headers_payload(struct http_head *http_head, uint8_t *bu
 			} else {
 				request_path_len =
 					snprintf(request_path_buffer, request_path_buffer_len, "&%s=%s", params->name, params->value);
+			}
+
+			if (request_path_len < 0 || request_path_len >= request_path_buffer_len) {
+				return -3;
 			}
 
 			count++;
@@ -411,11 +415,11 @@ static int http3_build_body_payload(const uint8_t *body, int body_len, uint8_t *
 
 static int _quicvarint_decode(const uint8_t *buffer, int buffer_len, uint64_t *value)
 {
-	if ((buffer[0] & 0xC0) == 0x00) {
-		if (buffer_len < 1) {
-			return -1;
-		}
+	if (buffer_len < 1) {
+		return -1;
+	}
 
+	if ((buffer[0] & 0xC0) == 0x00) {
 		*value = buffer[0];
 		return 1;
 	} else if ((buffer[0] & 0xC0) == 0x40) {
